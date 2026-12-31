@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.erhai.face-unlock</string>
+    <key>CFBundleName</key>
+    <string>erhai-face</string>
+    <key>CFBundleDisplayName</key>
+    <string>erhai-face</string>
+    <key>CFBundleVersion</key>
+    <string>1.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>NSCameraUsageDescription</key>
+    <string>erhai-face 需要使用前置摄像头进行本地人脸识别解锁和 sudo 验证（图像仅在内存中处理，不会保存或上传）。</string>
+</dict>
+</plist>

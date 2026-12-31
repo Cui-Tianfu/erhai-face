@@ -1,0 +1,35 @@
+# Build artifacts
+build/
+*.o
+*.dylib
+*.so
+*.dSYM/
+
+# ONNX model weights (download via scripts/download-models.sh)
+Models/*.onnx
+
+# Local runtime state / personal face data / logs (never commit!)
+.config/
+templates.json
+config.json
+daemon.log
+launchd.out.log
+launchd.err.log
+verify.sock
+paused
+
+# Captured images or temporary files
+*.png
+!Resources/unlockstatic.png
+*.jpg
+*.jpeg
+*.tmp
+tmp/
+
+# macOS / editor clutter
+.DS_Store
+._*
+*.swp
+*.swo
+.vscode/
+.idea/
