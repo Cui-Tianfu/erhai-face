@@ -8,6 +8,12 @@
 > - 一加平板 2 Pro 没有 Apple Secure Enclave (SEP)，解锁密码托管在**普通软件保护的 macOS Keychain**（`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`），代码里**没有任何明文密码**。
 > - **永远保留密码兜底**：无论守护进程是否崩溃、摄像头是否异常、是否暂停，`sudo` PAM 模块一律 fail-open（返回 `PAM_IGNORE`），锁屏与系统弹窗原本的密码输入框始终正常可用。
 
+## 演示视频
+
+https://github.com/user-attachments/assets/c250ffd6-9d6d-4e3a-b42a-3a1a007a3cb2
+
+> 实拍画面源自一加平板 2 Pro（`onepluspad-2pro-macos` v1.1.0，macOS 27.3.1），Apple 账户姓名与设备序列号已打码脱敏。
+
 ## 实测环境
 
 - 机型：OnePlus Pad 2 Pro（Snapdragon 8 Elite `sm8750`，无 SEP / Touch ID / ANE）
