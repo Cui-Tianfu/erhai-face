@@ -9,6 +9,11 @@ final class UnlockDaemon {
     private let paths: Paths
     private var isLocked = false
     private var lastLockTime: Date = .distantPast
+    private var lastWakeAttemptTime: Date = .distantPast
+    private var lockActivityTimer: DispatchSourceTimer?
+    private var wasDisplayAsleepOnLock = false
+    private var lastLockHIDIdle: TimeInterval = 0
+    private var systemSleeping = false
     private var consecutivePasswordFailures = 0
     private var verifyInFlight = false
     private let verifyStateLock = NSLock()
@@ -26,13 +31,44 @@ final class UnlockDaemon {
     private let guiAuthQueue = DispatchQueue(label: "com.erhai.face.guiauth", qos: .utility)
     private var guiAuthTimer: DispatchSourceTimer?
     private var lastHandledGUIAuthKey: String?
+    private var lastHandledGUIAuthVia: String?
+    private var lastRejectedGUIAuthLog: String = ""
+    private var lastCGWindowScanTime: Date = .distantPast
+    private static let cgWindowScanInterval: TimeInterval = 1.2
     private let guiAuthKeyLock = NSLock()
     private static let trustedGUIAuthBundles: Set<String> = [
         "com.apple.SecurityAgent",
+        "com.apple.SecurityAgentHelper.arm64",
+        "com.apple.SecurityAgentHelper.x86_64",
         "com.apple.coreservices.uiagent",
         "com.apple.LocalAuthenticationRemoteService",
         "com.apple.LocalAuthentication.UIAgent",
-        "com.apple.UserNotificationCenter"
+        "com.apple.UserNotificationCenter",
+        "com.apple.tcc.AuthorizationPromptService",
+        "com.apple.mcx.MCXDiskAuthorization",
+        "com.apple.settings.PrivacySecurity.extension"
+    ]
+    private static let trustedGUIAuthPathSuffixes: [String] = [
+        "/SecurityAgent.bundle/Contents/MacOS/SecurityAgent",
+        "/SecurityAgentHelper-arm64.xpc/Contents/MacOS/SecurityAgentHelper-arm64",
+        "/SecurityAgentHelper-x86_64.xpc/Contents/MacOS/SecurityAgentHelper-x86_64",
+        "/CoreServicesUIAgent.app/Contents/MacOS/CoreServicesUIAgent",
+        "/LocalAuthenticationRemoteService.xpc/Contents/MacOS/LocalAuthenticationRemoteService",
+        "/coreautha.bundle/Contents/MacOS/coreautha",
+        "/UserNotificationCenter.app/Contents/MacOS/UserNotificationCenter",
+        "/AuthorizationPromptService.app/Contents/MacOS/AuthorizationPromptService",
+        "/MCXDiskAuthorization.app/Contents/MacOS/MCXDiskAuthorization",
+        "/SecurityPrivacyExtension.appex/Contents/MacOS/SecurityPrivacyExtension"
+    ]
+    private static let trustedGUIAuthOwnerHints: [String] = [
+        "SecurityAgent",
+        "CoreServicesUIAgent",
+        "LocalAuthentication",
+        "coreautha",
+        "UserNotificationCenter",
+        "AuthorizationPrompt",
+        "MCXDiskAuthorization",
+        "SecurityPrivacy"
     ]
     private let warmAVF = WarmAVFCapture()
     private var rpcSocketFD: Int32 = -1
@@ -107,6 +143,9 @@ final class UnlockDaemon {
         dnc.addObserver(forName: NSNotification.Name("com.erhai.face.unlockNow"), object: nil, queue: .main) { [weak self] _ in
             self?.handleWake(source: "manual")
         }
+        dnc.addObserver(forName: NSNotification.Name("com.apple.screensaver.didstop"), object: nil, queue: .main) { [weak self] _ in
+            self?.handleWake(source: "screensaverStop")
+        }
 
         // Trigger TCC camera permission prompt owned by the daemon binary (`erhai-face request-camera`)
         dnc.addObserver(forName: NSNotification.Name("com.erhai.face.requestCamera"), object: nil, queue: .main) { [weak self] _ in
@@ -162,6 +201,9 @@ final class UnlockDaemon {
         }
         startVerifyRPCServer()
         startGUIAuthMonitor()
+        if isLocked {
+            startLockActivityMonitor()
+        }
 
         NSApplication.shared.setActivationPolicy(.prohibited)
         RunLoop.main.run()
@@ -175,17 +217,81 @@ final class UnlockDaemon {
         }
     }
 
+    private static func currentHIDIdleSeconds() -> TimeInterval {
+        guard let anyEvent = CGEventType(rawValue: ~0) else { return 0 }
+        return max(0, CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyEvent))
+    }
+
+    /// Lightweight lock-screen watcher (active ONLY while locked & not in full system sleep).
+    /// Covers display-only wakes (e.g. keyboard/mouse waking the panel while PreventUserIdleSystemSleep
+    /// blocks deep sleep) where IORegisterForSystemPower / screensDidWake / NativeGopDisplay stay silent.
+    private func startLockActivityMonitor() {
+        stopLockActivityMonitor()
+        guard isLocked, !systemSleeping else { return }
+        wasDisplayAsleepOnLock = (CGDisplayIsAsleep(CGMainDisplayID()) != 0)
+        lastLockHIDIdle = Self.currentHIDIdleSeconds()
+
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250), leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            self?.pollLockActivity()
+        }
+        lockActivityTimer = timer
+        timer.resume()
+    }
+
+    private func stopLockActivityMonitor() {
+        lockActivityTimer?.cancel()
+        lockActivityTimer = nil
+    }
+
+    private func pollLockActivity() {
+        guard isLocked, !systemSleeping else {
+            stopLockActivityMonitor()
+            return
+        }
+        guard Self.isScreenCurrentlyLocked() else {
+            isLocked = false
+            stopLockActivityMonitor()
+            return
+        }
+        let isAsleep = (CGDisplayIsAsleep(CGMainDisplayID()) != 0)
+        let idle = Self.currentHIDIdleSeconds()
+        let prevAsleep = wasDisplayAsleepOnLock
+        let prevIdle = lastLockHIDIdle
+        wasDisplayAsleepOnLock = isAsleep
+        lastLockHIDIdle = idle
+
+        guard !isVerifyInFlight,
+              !paths.isPaused(),
+              consecutivePasswordFailures < maxPasswordFailures else {
+            return
+        }
+
+        if prevAsleep && !isAsleep {
+            handleWake(source: "displayAwakePoll")
+            return
+        }
+
+        if !isAsleep && prevIdle >= 2.0 && idle < 1.0 && idle < prevIdle &&
+            Date().timeIntervalSince(lastWakeAttemptTime) >= 3.0 {
+            handleWake(source: "hidWake")
+        }
+    }
+
     private func handleLocked() {
         isLocked = true
         lastLockTime = Date()
         // Immediately release the camera when locking so idle standby never keeps it active.
         warmAVF.cancel()
         FaceHUDController.shared.setLockSpaceActive(true)
+        startLockActivityMonitor()
         log("screen locked")
     }
 
     private func handleUnlocked() {
         isLocked = false
+        stopLockActivityMonitor()
         consecutivePasswordFailures = 0
         // Keep lock space briefly if a success animation is playing out, then undelegate
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
@@ -254,17 +360,33 @@ final class UnlockDaemon {
         case Self.msgCanSystemSleep, Self.msgSystemWillSleep:
             if messageType == Self.msgSystemWillSleep {
                 warmAVF.cancel()
+                DispatchQueue.main.async { [weak self] in
+                    self?.systemSleeping = true
+                    self?.stopLockActivityMonitor()
+                }
             }
             if powerRootPort != 0 {
                 IOAllowPowerChange(powerRootPort, Int(bitPattern: messageArg))
             }
         case Self.msgSystemWillPowerOn:
             DispatchQueue.main.async { [weak self] in
-                self?.handleEarlyWake(source: "ioWillPowerOn")
+                guard let self = self else { return }
+                self.systemSleeping = false
+                if Self.isScreenCurrentlyLocked() {
+                    self.isLocked = true
+                    self.startLockActivityMonitor()
+                }
+                self.handleEarlyWake(source: "ioWillPowerOn")
             }
         case Self.msgSystemHasPoweredOn:
             DispatchQueue.main.async { [weak self] in
-                self?.handleWake(source: "ioHasPoweredOn")
+                guard let self = self else { return }
+                self.systemSleeping = false
+                if Self.isScreenCurrentlyLocked() {
+                    self.isLocked = true
+                    self.startLockActivityMonitor()
+                }
+                self.handleWake(source: "ioHasPoweredOn")
             }
         default:
             break
@@ -798,31 +920,48 @@ final class UnlockDaemon {
         log("gui-auth monitor active (allowlist=\(Self.trustedGUIAuthBundles.count))")
     }
 
-    private func focusedTrustedAuthField() -> (pid: pid_t, bundleID: String, key: String)? {
-        let systemWide = AXUIElementCreateSystemWide()
-        var focusedObj: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
-              let focused = focusedObj else {
+    private static func procPath(for pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: 4096)
+        let len = proc_pidpath(pid, &buf, UInt32(buf.count))
+        guard len > 0 else { return nil }
+        return String(cString: buf)
+    }
+
+    private func trustedAuthIdentity(for pid: pid_t) -> (bundleID: String, execPath: String)? {
+        guard pid > 0 else { return nil }
+        let app = NSRunningApplication(processIdentifier: pid)
+        let bundleID = app?.bundleIdentifier
+        guard let execPath = app?.executableURL?.path ?? Self.procPath(for: pid),
+              execPath.hasPrefix("/System/") else {
             return nil
         }
-        let el = focused as! AXUIElement
+        if let bid = bundleID, Self.trustedGUIAuthBundles.contains(bid) {
+            return (bundleID: bid, execPath: execPath)
+        }
+        if Self.trustedGUIAuthPathSuffixes.contains(where: { execPath.hasSuffix($0) }) {
+            let label = bundleID ?? URL(fileURLWithPath: execPath).lastPathComponent
+            return (bundleID: label, execPath: execPath)
+        }
+        return nil
+    }
 
+    private func secureFieldInfo(from el: AXUIElement) -> (pid: pid_t, key: String)? {
         var roleObj: CFTypeRef?
         var subroleObj: CFTypeRef?
         guard AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleObj) == .success,
-              let role = roleObj as? String, role == (kAXTextFieldRole as String),
-              AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &subroleObj) == .success,
-              let subrole = subroleObj as? String, subrole == "AXSecureTextField" else {
+              let role = roleObj as? String else {
             return nil
         }
+        let subrole: String? = (AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &subroleObj) == .success)
+            ? (subroleObj as? String)
+            : nil
+        let isSecure = (role == (kAXTextFieldRole as String) && subrole == "AXSecureTextField")
+            || role == "AXSecureTextField"
+        guard isSecure else { return nil }
 
         var pid: pid_t = 0
-        guard AXUIElementGetPid(el, &pid) == .success, pid > 0,
-              let app = NSRunningApplication(processIdentifier: pid),
-              let bundleID = app.bundleIdentifier,
-              Self.trustedGUIAuthBundles.contains(bundleID),
-              let execPath = app.executableURL?.path,
-              execPath.hasPrefix("/System/") else {
+        guard AXUIElementGetPid(el, &pid) == .success, pid > 0 else {
             return nil
         }
 
@@ -839,13 +978,110 @@ final class UnlockDaemon {
             AXValueGetValue(sv as! AXValue, .cgSize, &size)
         }
         let key = "\(pid):\(Int(pos.x / 20)):\(Int(pos.y / 20)):\(Int(size.width / 20)):\(Int(size.height / 20))"
-        return (pid: pid, bundleID: bundleID, key: key)
+        return (pid: pid, key: key)
+    }
+
+    private func evaluateFocusedCandidate(_ el: AXUIElement, via: String) -> (pid: pid_t, bundleID: String, key: String, via: String)? {
+        guard let info = secureFieldInfo(from: el) else { return nil }
+        if let identity = trustedAuthIdentity(for: info.pid) {
+            guiAuthKeyLock.lock()
+            lastRejectedGUIAuthLog = ""
+            guiAuthKeyLock.unlock()
+            return (pid: info.pid, bundleID: identity.bundleID, key: info.key, via: via)
+        }
+        // Rate-limited debug log for untrusted Apple secure fields (never logs values/titles)
+        let app = NSRunningApplication(processIdentifier: info.pid)
+        let bid = app?.bundleIdentifier ?? ""
+        if bid.hasPrefix("com.apple.") || paths.loadConfig().daemonDebug {
+            let execPath = app?.executableURL?.path ?? Self.procPath(for: info.pid) ?? ""
+            let isSys = execPath.hasPrefix("/System/")
+            let safeBid = bid.hasPrefix("com.apple.") ? bid : "<non-apple>"
+            let sig = "\(via):\(info.pid):\(safeBid):sys=\(isSys)"
+            guiAuthKeyLock.lock()
+            let shouldLog = (sig != lastRejectedGUIAuthLog)
+            if shouldLog {
+                lastRejectedGUIAuthLog = sig
+            }
+            guiAuthKeyLock.unlock()
+            if shouldLog {
+                log("gui-auth: skipped secure field via=\(via) pid=\(info.pid) bundle=\(safeBid) isSystem=\(isSys)")
+            }
+        }
+        return nil
+    }
+
+    private func focusedTrustedAuthField(forceWindowScan: Bool = false) -> (target: (pid: pid_t, bundleID: String, key: String, via: String)?, skippedWindowScan: Bool) {
+        // Tier 1: system-wide focused UI element
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedObj: CFTypeRef?
+        let sysErr = AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedObj)
+        if sysErr == .success, let focused = focusedObj {
+            if let hit = evaluateFocusedCandidate(focused as! AXUIElement, via: "systemWide") {
+                return (hit, false)
+            }
+        }
+
+        // Tier 2: frontmost application (workaround when systemWide returns kAXErrorCannotComplete -25204)
+        if let front = NSWorkspace.shared.frontmostApplication {
+            let appEl = AXUIElementCreateApplication(front.processIdentifier)
+            var frontObj: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &frontObj) == .success,
+               let ff = frontObj {
+                if let hit = evaluateFocusedCandidate(ff as! AXUIElement, via: "frontmost") {
+                    return (hit, false)
+                }
+            }
+        }
+
+        // Tier 3: visible on-screen windows owned by trusted system auth agents
+        // (covers modal/floating panels & XPC view services when host app remains frontmost).
+        // Throttled during steady-state polling to avoid unnecessary WindowServer IPC overhead.
+        let now = Date()
+        let shouldScanWindows: Bool
+        if forceWindowScan {
+            shouldScanWindows = true
+        } else {
+            guiAuthKeyLock.lock()
+            if now.timeIntervalSince(lastCGWindowScanTime) >= Self.cgWindowScanInterval {
+                lastCGWindowScanTime = now
+                shouldScanWindows = true
+            } else {
+                shouldScanWindows = false
+            }
+            guiAuthKeyLock.unlock()
+        }
+        guard shouldScanWindows else { return (nil, true) }
+
+        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            var checked = Set<pid_t>()
+            let selfPID = getpid()
+            for w in list {
+                let pid = w[kCGWindowOwnerPID as String] as? Int32 ?? 0
+                if pid <= 0 || pid == selfPID || checked.contains(pid) { continue }
+                let layer = w[kCGWindowLayer as String] as? Int ?? 0
+                let owner = w[kCGWindowOwnerName as String] as? String ?? ""
+                let ownerLooksAuth = Self.trustedGUIAuthOwnerHints.contains { owner.localizedCaseInsensitiveContains($0) }
+                guard layer != 0 || ownerLooksAuth else { continue }
+                checked.insert(pid)
+                guard trustedAuthIdentity(for: pid) != nil else { continue }
+                let appEl = AXUIElementCreateApplication(pid)
+                var appFocObj: CFTypeRef?
+                if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &appFocObj) == .success,
+                   let af = appFocObj {
+                    if let hit = evaluateFocusedCandidate(af as! AXUIElement, via: "cgWindow") {
+                        return (hit, false)
+                    }
+                }
+            }
+        }
+        return (nil, false)
     }
 
     private func checkForGUIAuthPrompt() {
         guard !Self.isScreenCurrentlyLocked() else {
             guiAuthKeyLock.lock()
             lastHandledGUIAuthKey = nil
+            lastHandledGUIAuthVia = nil
             guiAuthKeyLock.unlock()
             return
         }
@@ -857,9 +1093,13 @@ final class UnlockDaemon {
         let cfg = loadCachedConfig()
         guard cfg.guiAuthEnabled else { return }
 
-        guard let target = focusedTrustedAuthField() else {
+        let scan = focusedTrustedAuthField()
+        guard let target = scan.target else {
             guiAuthKeyLock.lock()
-            lastHandledGUIAuthKey = nil
+            if !scan.skippedWindowScan || lastHandledGUIAuthVia != "cgWindow" {
+                lastHandledGUIAuthKey = nil
+                lastHandledGUIAuthVia = nil
+            }
             guiAuthKeyLock.unlock()
             return
         }
@@ -868,6 +1108,7 @@ final class UnlockDaemon {
         let alreadyHandled = (lastHandledGUIAuthKey == target.key)
         if !alreadyHandled {
             lastHandledGUIAuthKey = target.key
+            lastHandledGUIAuthVia = target.via
         }
         guiAuthKeyLock.unlock()
         guard !alreadyHandled else { return }
@@ -877,7 +1118,7 @@ final class UnlockDaemon {
         }
     }
 
-    private func attemptGUIAuth(target: (pid: pid_t, bundleID: String, key: String), cfg: AppConfig) {
+    private func attemptGUIAuth(target: (pid: pid_t, bundleID: String, key: String, via: String), cfg: AppConfig) {
         guard !Self.isScreenCurrentlyLocked(), !paths.isPaused() else { return }
         guard remainingCameraBackoff() <= 0 else { return }
         let store = loadCachedStore()
@@ -885,7 +1126,7 @@ final class UnlockDaemon {
         guard tryBeginVerify() else { return }
 
         let tStart = Date()
-        log("gui-auth: detected \(target.bundleID) (pid=\(target.pid))")
+        log("gui-auth: detected \(target.bundleID) (pid=\(target.pid), via=\(target.via))")
         FaceHUDController.shared.show(state: .scanning, label: "正在识别面容", autoHideAfter: 6.0)
 
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
@@ -900,7 +1141,7 @@ final class UnlockDaemon {
                 stopIfUnlocked: false
             )
             guard !Self.isScreenCurrentlyLocked(),
-                  let nowTarget = self.focusedTrustedAuthField(),
+                  let nowTarget = self.focusedTrustedAuthField(forceWindowScan: true).target,
                   nowTarget.pid == target.pid,
                   nowTarget.bundleID == target.bundleID else {
                 FaceHUDController.shared.show(state: .hide)
@@ -984,6 +1225,7 @@ final class UnlockDaemon {
 
         let cfg = paths.loadConfig()
         let wakeStart = Date()
+        lastWakeAttemptTime = wakeStart
         log("attempt(\(source)): started (warmup=\(cfg.warmupFrames), backend=\(cfg.backend), avfAuth=\(warmAVF.isAuthorized))")
         // Launch capture immediately on userInteractive QoS in parallel with showing HUD
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
