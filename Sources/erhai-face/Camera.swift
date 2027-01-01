@@ -6,10 +6,36 @@ import ImageIO
 enum CameraError: Error, LocalizedError {
     case erhaiBinaryMissing
     case captureFailed(String)
+    case busy(String)
     case timeout
     case noCameraAvailable
     case imageLoadFailed
     case permissionDenied
+
+    static func isBusyMessage(_ msg: String) -> Bool {
+        let low = msg.lowercased()
+        return low.contains("0xe00002d5") ||
+               low.contains("driver live stream unavailable") ||
+               low.contains("device busy") ||
+               low.contains("kioreturnbusy")
+    }
+
+    static func isFatalForRetry(_ error: Error) -> Bool {
+        switch error {
+        case CameraError.busy, CameraError.permissionDenied, CameraError.erhaiBinaryMissing, CameraError.noCameraAvailable:
+            return true
+        case CameraError.captureFailed(let msg):
+            return isBusyMessage(msg)
+        default:
+            return false
+        }
+    }
+
+    var isBusy: Bool {
+        if case .busy = self { return true }
+        if case .captureFailed(let msg) = self { return Self.isBusyMessage(msg) }
+        return false
+    }
 
     var errorDescription: String? {
         switch self {
@@ -17,6 +43,8 @@ enum CameraError: Error, LocalizedError {
             return "未找到 /opt/erhai/bin/erhai-camera"
         case .captureFailed(let msg):
             return "抓帧失败: \(msg)"
+        case .busy(let msg):
+            return "前置摄像头忙/不可用 (\(msg))；若持续出现，可能是驱动异常锁定 (gHardwareUnsafe)，需重启系统恢复"
         case .timeout:
             return "摄像头抓帧超时"
         case .noCameraAvailable:
@@ -131,7 +159,11 @@ final class CameraCapture {
         guard proc.terminationStatus == 0 else {
             let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            throw CameraError.captureFailed(errStr.isEmpty ? "exit \(proc.terminationStatus)" : errStr)
+            let msg = errStr.isEmpty ? "exit \(proc.terminationStatus)" : errStr
+            if CameraError.isBusyMessage(msg) {
+                throw CameraError.busy(msg)
+            }
+            throw CameraError.captureFailed(msg)
         }
 
         guard let pngData = try? Data(contentsOf: outURL),
@@ -296,6 +328,9 @@ final class WarmAVFCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var doneSem: DispatchSemaphore?
     private var prepared = false
     private var stopGeneration: UInt64 = 0
+    private var lastStopFinished: Date = .distantPast
+    // Give Sm8750Camera a brief settle window after stopRunning() before re-starting.
+    private let minStreamGap: TimeInterval = 0.25
 
     var isAuthorized: Bool {
         AVCaptureDevice.authorizationStatus(for: .video) == .authorized
@@ -396,6 +431,12 @@ final class WarmAVFCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
             self.stateLock.lock()
+            let gap = self.minStreamGap - Date().timeIntervalSince(self.lastStopFinished)
+            self.stateLock.unlock()
+            if gap > 0 {
+                Thread.sleep(forTimeInterval: gap)
+            }
+            self.stateLock.lock()
             let stillWanted = (self.stopGeneration == startGen) && (self.pixelBufferHandler != nil)
             self.stateLock.unlock()
             if stillWanted && !s.isRunning {
@@ -420,6 +461,9 @@ final class WarmAVFCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             self.stateLock.unlock()
             if shouldStop && s.isRunning {
                 s.stopRunning()
+                self.stateLock.lock()
+                self.lastStopFinished = Date()
+                self.stateLock.unlock()
             }
         }
 
@@ -456,6 +500,9 @@ final class WarmAVFCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             self.stateLock.unlock()
             if shouldStop && s.isRunning {
                 s.stopRunning()
+                self.stateLock.lock()
+                self.lastStopFinished = Date()
+                self.stateLock.unlock()
             }
         }
     }

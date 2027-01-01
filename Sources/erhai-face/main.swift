@@ -82,7 +82,7 @@ func readHiddenPassword(prompt: String) -> String? {
     return pwd
 }
 
-func tryDaemonRPCVerify(socketPath: String, timeoutSeconds: Double) -> Int32? {
+func tryDaemonRPCVerify(socketPath: String, timeoutSeconds: Double, wantJSON: Bool = false) -> (exitCode: Int32, raw: String)? {
     let fm = FileManager.default
     guard fm.fileExists(atPath: socketPath) else { return nil }
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -107,16 +107,29 @@ func tryDaemonRPCVerify(socketPath: String, timeoutSeconds: Double) -> Int32? {
     var tv = timeval(tv_sec: max(2, Int(timeoutSeconds) + 1), tv_usec: 0)
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-    let cmd = "VERIFY\n"
+    let cmd = wantJSON ? "VERIFY_JSON\n" : "VERIFY\n"
     _ = cmd.withCString { send(fd, $0, strlen($0), 0) }
 
-    var buf = [UInt8](repeating: 0, count: 128)
+    var buf = [UInt8](repeating: 0, count: 1024)
     let n = recv(fd, &buf, buf.count, 0)
     guard n > 0, let resp = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
         return nil
     }
-    if resp.hasPrefix("OK") { return 0 }
-    if resp.hasPrefix("FAIL") { return 1 }
+    if wantJSON && resp.hasPrefix("{") {
+        if let data = resp.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let matched = (obj["matched"] as? Bool) == true
+            let reason = obj["reason"] as? String ?? ""
+            if matched { return (0, resp) }
+            if reason == "camera_busy" || reason == "camera_unavailable" { return (3, resp) }
+            if reason == "paused" || reason == "no_templates" { return (2, resp) }
+            return (1, resp)
+        }
+        return nil
+    }
+    if resp.hasPrefix("OK") { return (0, resp) }
+    if resp.hasPrefix("BUSY") { return (3, resp) }
+    if resp.hasPrefix("FAIL") { return (1, resp) }
     return nil
 }
 
@@ -326,16 +339,48 @@ func run() -> Int32 {
             return 2
         }
 
-        // Turbo path: delegate to warm unlock-daemon RPC (warm Vision + GPU + AVFoundation stream)
-        if !args.flags.contains("no-rpc") && !verbose && !jsonOut &&
+        // Reuse the warm unlock-daemon RPC stream (including for --verbose / --json) so CLI calls
+        // never spawn overlapping cold erhai-camera sessions against the running daemon.
+        // Older daemons that reject VERIFY_JSON return nil and transparently fall back.
+        if !args.flags.contains("no-rpc") &&
            args.options["threshold"] == nil && args.options["backend"] == nil {
             let sock = paths.configDir.appendingPathComponent(UnlockDaemon.socketFilename).path
             let rpcTimeout = args.doubleOption("timeout", default: cfg.timeoutSeconds)
-            if let rc = tryDaemonRPCVerify(socketPath: sock, timeoutSeconds: rpcTimeout) {
-                if !quiet {
-                    print(rc == 0 ? "✓ 人脸验证通过" : "✗ 人脸验证未通过")
+            let wantJSON = verbose || jsonOut
+            if let rpc = tryDaemonRPCVerify(socketPath: sock, timeoutSeconds: rpcTimeout, wantJSON: wantJSON) {
+                if jsonOut && rpc.raw.hasPrefix("{") {
+                    print(rpc.raw)
+                } else if verbose && rpc.raw.hasPrefix("{"),
+                          let data = rpc.raw.data(using: .utf8),
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let via = obj["via"] as? String ?? "rpc"
+                    let reason = obj["reason"] as? String ?? ""
+                    let detail = obj["detail"] as? String ?? ""
+                    let label = obj["label"] as? String ?? ""
+                    let ms = obj["elapsedMs"] as? Int ?? 0
+                    let attempts = obj["attempts"] as? Int ?? 0
+                    let dist = obj["distance"] as? Double
+                    let cos = obj["cosine"] as? Double
+                    let stats = (dist != nil && cos != nil)
+                        ? String(format: "dist=%.4f cos=%.4f", dist!, cos!)
+                        : detail
+                    if rpc.exitCode == 0 {
+                        print("✓ 人脸验证通过 [\(label)] (via=\(via), attempts=\(attempts), total=\(ms)ms, \(stats))")
+                    } else if rpc.exitCode == 3 {
+                        fputs("⚠ 摄像头暂不可用（\(reason): \(detail)），未进行人脸比对；若重启守护进程后仍报 0xe00002d5，可能是 Sm8750Camera 驱动异常锁定，需重启系统恢复。\n", stderr)
+                    } else {
+                        print("✗ 人脸验证未通过 (via=\(via), attempts=\(attempts), total=\(ms)ms, reason=\(reason), \(stats))")
+                    }
+                } else if !quiet {
+                    if rpc.exitCode == 0 {
+                        print("✓ 人脸验证通过")
+                    } else if rpc.exitCode == 3 {
+                        fputs("⚠ 摄像头暂不可用（设备忙 0xe00002d5），未进行人脸比对；若持续出现请尝试重启系统。\n", stderr)
+                    } else {
+                        print("✗ 人脸验证未通过")
+                    }
                 }
-                return rc
+                return rpc.exitCode
             }
         }
 
@@ -350,6 +395,7 @@ func run() -> Int32 {
         var lastDist = Double.infinity
         var lastCos = -1.0
         var lastReason = "timeout"
+        var cameraUnavailable = false
 
         let maxAttempts = max(1, effCfg.maxVerifyAttempts)
         FaceHUDController.postRemote(state: .scanning, label: "正在识别面容")
@@ -363,6 +409,7 @@ func run() -> Int32 {
                     warmupFrames: warmup,
                     timeout: max(1.0, remaining)
                 )
+                cameraUnavailable = false
                 let res = FaceEngine.extract(from: img, config: effCfg, requireQuality: false)
                 switch res {
                 case .success(let f):
@@ -409,29 +456,36 @@ func run() -> Int32 {
                     if verbose && !jsonOut { print("[#\(attempt)] \(msg)") }
                 }
             } catch {
-                lastReason = error.localizedDescription
+                let isBusy = (error as? CameraError)?.isBusy == true
+                lastReason = isBusy ? "camera_busy" : error.localizedDescription
+                cameraUnavailable = true
                 if verbose && !jsonOut { fputs("[#\(attempt)] 摄像头错误: \(error.localizedDescription)\n", stderr) }
+                if CameraError.isFatalForRetry(error) {
+                    break
+                }
             }
 
-            if attempt < maxAttempts && deadline.timeIntervalSinceNow > 0.4 {
-                Thread.sleep(forTimeInterval: 0.25)
+            if attempt < maxAttempts && deadline.timeIntervalSinceNow > 0.9 {
+                Thread.sleep(forTimeInterval: 0.85)
             }
         }
 
-        FaceHUDController.postRemote(state: .failed, label: "未识别")
+        FaceHUDController.postRemote(state: .failed, label: cameraUnavailable ? "摄像头忙" : "未识别")
         if jsonOut {
             let dStr = lastDist.isFinite ? String(format: "%.4f", lastDist) : "null"
             print(String(format: "{\"matched\":false,\"reason\":\"%@\",\"distance\":%@,\"cosine\":%.4f}",
                          lastReason.replacingOccurrences(of: "\"", with: "'"), dStr, lastCos))
         } else if !quiet {
-            if lastDist.isFinite {
+            if cameraUnavailable {
+                fputs("⚠ 摄像头暂不可用 (\(lastReason))，未进行人脸比对；若持续出现 0xe00002d5，可能是 Sm8750Camera 驱动异常锁定，需重启系统恢复。\n", stderr)
+            } else if lastDist.isFinite {
                 print(String(format: "✗ 人脸验证未通过 (最佳 distance=%.4f > %.3f, cosine=%.4f)",
                              lastDist, effCfg.threshold, lastCos))
             } else {
                 print("✗ 人脸验证未通过 (\(lastReason))")
             }
         }
-        return 1
+        return cameraUnavailable ? 3 : 1
 
     case "delete":
         var store = paths.loadStore()

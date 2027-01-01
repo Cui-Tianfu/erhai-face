@@ -11,6 +11,9 @@ final class UnlockDaemon {
     private var lastLockTime: Date = .distantPast
     private var consecutivePasswordFailures = 0
     private var verifyInFlight = false
+    private let verifyStateLock = NSLock()
+    private var consecutiveCameraBusyErrors = 0
+    private var cameraUnavailableUntil: Date = .distantPast
     private let maxPasswordFailures = 2
     private var cachedPassword: String?
     private let passwordLock = NSLock()
@@ -285,8 +288,56 @@ final class UnlockDaemon {
         }
     }
 
+    private var isVerifyInFlight: Bool {
+        verifyStateLock.lock()
+        defer { verifyStateLock.unlock() }
+        return verifyInFlight
+    }
+
+    private func tryBeginVerify() -> Bool {
+        verifyStateLock.lock()
+        defer { verifyStateLock.unlock() }
+        if verifyInFlight { return false }
+        verifyInFlight = true
+        return true
+    }
+
+    private func endVerify() {
+        verifyStateLock.lock()
+        verifyInFlight = false
+        verifyStateLock.unlock()
+    }
+
+    private func remainingCameraBackoff() -> TimeInterval {
+        verifyStateLock.lock()
+        defer { verifyStateLock.unlock() }
+        return max(0, cameraUnavailableUntil.timeIntervalSinceNow)
+    }
+
+    private func recordCameraSuccess() {
+        verifyStateLock.lock()
+        consecutiveCameraBusyErrors = 0
+        cameraUnavailableUntil = .distantPast
+        verifyStateLock.unlock()
+    }
+
+    private func recordCameraBusy(detail: String) {
+        verifyStateLock.lock()
+        consecutiveCameraBusyErrors += 1
+        let count = consecutiveCameraBusyErrors
+        let cooldown: TimeInterval
+        switch count {
+        case 1: cooldown = 15
+        case 2: cooldown = 45
+        default: cooldown = 120
+        }
+        cameraUnavailableUntil = Date().addingTimeInterval(cooldown)
+        verifyStateLock.unlock()
+        log("camera busy (#\(count)): backing off \(Int(cooldown))s (\(detail)); if persistent across wake/probe, Sm8750Camera may have latched gHardwareUnsafe and require a reboot")
+    }
+
     private func handleEarlyWake(source: String) {
-        if verifyInFlight { return }
+        if isVerifyInFlight { return }
         guard Self.isScreenCurrentlyLocked() else { return }
         isLocked = true
         earlyWakeStart = Date()
@@ -303,7 +354,7 @@ final class UnlockDaemon {
             }
             return
         }
-        if verifyInFlight {
+        if isVerifyInFlight {
             if let early = earlyWakeStart, !earlyWakeSource.isEmpty, source != earlyWakeSource {
                 let leadMs = Int(Date().timeIntervalSince(early) * 1000)
                 log("wake(\(source)): already in flight (headStart=\(leadMs)ms from \(earlyWakeSource))")
@@ -316,6 +367,12 @@ final class UnlockDaemon {
         }
         if consecutivePasswordFailures >= maxPasswordFailures {
             log("wake(\(source)): reached max password failures (\(maxPasswordFailures)), waiting for manual unlock")
+            return
+        }
+        let backoff = remainingCameraBackoff()
+        if source != "manual" && backoff > 0 {
+            log("wake(\(source)): camera busy backoff (\(Int(ceil(backoff)))s left), skip")
+            FaceHUDController.shared.show(state: .failed, label: "摄像头忙", autoHideAfter: 1.5)
             return
         }
 
@@ -391,12 +448,23 @@ final class UnlockDaemon {
                     let n = recv(client, &buf, buf.count, 0)
                     guard n > 0 else { return }
                     let cmd = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    guard cmd == "VERIFY" else {
+                    guard cmd == "VERIFY" || cmd == "VERIFY_JSON" else {
                         self.sendRPC(client, "ERR bad_cmd\n")
                         return
                     }
-                    let (matched, detail) = self.runRPCVerify()
-                    self.sendRPC(client, matched ? "OK \(detail)\n" : "FAIL \(detail)\n")
+                    let result = self.runRPCVerify()
+                    if cmd == "VERIFY_JSON" {
+                        self.sendRPC(client, result.toJSON() + "\n")
+                    } else {
+                        switch result.outcome {
+                        case .matched:
+                            self.sendRPC(client, "OK \(result.detail)\n")
+                        case .cameraUnavailable:
+                            self.sendRPC(client, "BUSY \(result.detail)\n")
+                        case .mismatch, .aborted:
+                            self.sendRPC(client, "FAIL \(result.detail)\n")
+                        }
+                    }
                 }
             }
         }
@@ -408,18 +476,65 @@ final class UnlockDaemon {
         }
     }
 
-    /// Unlocked verification path (`sudo`): uses warm GPU Vision (88ms) + warm AVF stream when available.
-    private func runRPCVerify() -> (Bool, String) {
-        guard !paths.isPaused() else { return (false, "paused") }
+    private enum MatchOutcome {
+        case matched
+        case mismatch
+        case cameraUnavailable
+        case aborted
+    }
+
+    private struct MatchResult {
+        var outcome: MatchOutcome
+        var reason: String
+        var detail: String
+        var label: String = ""
+        var distance: Double? = nil
+        var cosine: Double = -1.0
+        var attempts: Int = 0
+        var elapsedMs: Int = 0
+        var via: String = "rpc"
+
+        func toJSON() -> String {
+            let obj: [String: Any] = [
+                "matched": outcome == .matched,
+                "reason": reason,
+                "detail": detail,
+                "label": label,
+                "distance": distance.map { $0 as Any } ?? NSNull(),
+                "cosine": cosine,
+                "attempts": attempts,
+                "elapsedMs": elapsedMs,
+                "via": via
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
+               let s = String(data: data, encoding: .utf8) {
+                return s
+            }
+            return "{\"matched\":false,\"reason\":\"encode_error\"}"
+        }
+    }
+
+    /// Unlocked verification path (`sudo` / CLI `verify`): uses warm GPU Vision + serialized warm AVF stream.
+    private func runRPCVerify() -> MatchResult {
+        guard !paths.isPaused() else {
+            return MatchResult(outcome: .aborted, reason: "paused", detail: "paused")
+        }
         let store = loadCachedStore()
-        guard !store.templates.isEmpty else { return (false, "no_templates") }
+        guard !store.templates.isEmpty else {
+            return MatchResult(outcome: .aborted, reason: "no_templates", detail: "no_templates")
+        }
+        guard tryBeginVerify() else {
+            return MatchResult(outcome: .cameraUnavailable, reason: "camera_busy", detail: "verify_in_flight")
+        }
+        defer { endVerify() }
+
         let cfg = paths.loadConfig()
         let locked = Self.isScreenCurrentlyLocked()
         let useCPU = locked ? cfg.forceCPU : false
         let tStart = Date()
 
         FaceHUDController.shared.show(state: .scanning, label: "正在识别面容", autoHideAfter: 6.0)
-        let (matched, info) = performFastMatch(
+        let result = performFastMatch(
             source: "rpc",
             store: store,
             cfg: cfg,
@@ -427,16 +542,19 @@ final class UnlockDaemon {
             tStart: tStart,
             stopIfUnlocked: false
         )
-        FaceHUDController.shared.show(
-            state: matched ? .success : .failed,
-            label: matched ? "验证通过" : "未识别",
-            autoHideAfter: matched ? 1.4 : 1.3
-        )
-        return (matched, info)
+        switch result.outcome {
+        case .matched:
+            FaceHUDController.shared.show(state: .success, label: "验证通过", autoHideAfter: 1.4)
+        case .cameraUnavailable:
+            FaceHUDController.shared.show(state: .failed, label: "摄像头忙", autoHideAfter: 1.6)
+        case .mismatch, .aborted:
+            FaceHUDController.shared.show(state: .failed, label: "未识别", autoHideAfter: 1.3)
+        }
+        return result
     }
 
     /// Unified fast verification using warm AVFoundation stream (zero subprocess, zero PNG, 3-33ms retries),
-    /// with seamless fallback to erhai-camera if AVF isn't authorized or fails to start.
+    /// with bounded fallback to erhai-camera that stops immediately on busy/permission errors.
     private func performFastMatch(
         source: String,
         store: TemplateStore,
@@ -444,9 +562,25 @@ final class UnlockDaemon {
         useCPU: Bool,
         tStart: Date,
         stopIfUnlocked: Bool
-    ) -> (Bool, String) {
+    ) -> MatchResult {
+        let backoff = remainingCameraBackoff()
+        if source != "manual" && backoff > 0 {
+            let msg = "camera_busy_cooldown:\(Int(ceil(backoff)))s"
+            return MatchResult(
+                outcome: .cameraUnavailable,
+                reason: "camera_busy",
+                detail: msg,
+                elapsedMs: Int(Date().timeIntervalSince(tStart) * 1000),
+                via: "cooldown"
+            )
+        }
+
         var matchedResult = false
+        var lastReason = "no_face"
         var lastInfo = "no_face"
+        var lastLabel = ""
+        var bestDist: Double? = nil
+        var bestCos = -1.0
         var attemptNum = 0
 
         let tryAVF = (cfg.backend != "erhai") && warmAVF.isAuthorized
@@ -454,6 +588,7 @@ final class UnlockDaemon {
             let avfOK = warmAVF.runPixelBufferStream(maxFrames: 10, timeout: min(4.0, cfg.timeoutSeconds)) { [weak self] pb, capMs in
                 guard let self = self else { return true }
                 if stopIfUnlocked && !Self.isScreenCurrentlyLocked() {
+                    lastReason = "already_unlocked"
                     lastInfo = "already_unlocked"
                     return true
                 }
@@ -468,46 +603,86 @@ final class UnlockDaemon {
                     self.log(String(format: "attempt(%@-avf) #%d: cap=%dms vis=%dms total=%dms eng=%@ cpu=%@ dist=%.4f cos=%.4f thr=%.4f match=%@",
                                     source, attemptNum, capMs, visMs, totalMs, face.model, useCPU ? "Y" : "N",
                                     m.bestDistance, m.bestCosine, m.threshold, m.matched ? "YES" : "NO"))
+                    bestDist = m.bestDistance
+                    bestCos = m.bestCosine
+                    lastLabel = m.bestTemplate?.label ?? ""
+                    lastReason = m.matched ? "matched" : "mismatch"
                     lastInfo = String(format: "%.4f %.4f", m.bestDistance, m.bestCosine)
                     if m.matched {
                         matchedResult = true
                         return true
                     }
                 case .noFace:
+                    lastReason = "no_face"
                     lastInfo = "no_face"
                     if attemptNum == 1 {
                         self.log("attempt(\(source)-avf) #1: cap=\(capMs)ms vis=\(visMs)ms total=\(totalMs)ms no face")
                     }
                 case .tooSmall(let r):
+                    lastReason = "face_too_small"
                     lastInfo = String(format: "too_small:%.2f", r)
                 case .tooDark(let b):
+                    lastReason = "too_dark"
                     lastInfo = String(format: "too_dark:%.2f", b)
                 case .eyesMissing:
+                    lastReason = "eyes_missing"
                     lastInfo = "eyes_missing"
                 case .failed(let msg):
+                    lastReason = "extract_failed"
                     lastInfo = msg
                 }
                 return false
             }
             if avfOK {
-                return (matchedResult, lastInfo)
+                recordCameraSuccess()
+                return MatchResult(
+                    outcome: matchedResult ? .matched : (lastReason == "already_unlocked" ? .aborted : .mismatch),
+                    reason: lastReason,
+                    detail: lastInfo,
+                    label: lastLabel,
+                    distance: bestDist,
+                    cosine: bestCos,
+                    attempts: attemptNum,
+                    elapsedMs: Int(Date().timeIntervalSince(tStart) * 1000),
+                    via: "rpc-avf"
+                )
             }
-            log("attempt(\(source)): AVF stream unavailable, falling back to erhai-camera")
+            log("attempt(\(source)): AVF stream unavailable, probing erhai-camera once")
         }
 
-        // Fallback: erhai-camera subprocess
-        let attempts = max(1, cfg.maxWakeAttempts)
+        // Fallback: erhai-camera subprocess.
+        // If AVF already failed to open the stream, probe erhai-camera only once to avoid hammering a wedged driver.
+        let attempts = tryAVF ? 1 : max(1, cfg.maxWakeAttempts)
+        var gotAnyFrame = false
         for i in 1...attempts {
             if stopIfUnlocked && !Self.isScreenCurrentlyLocked() {
-                return (false, "already_unlocked")
+                return MatchResult(
+                    outcome: .aborted,
+                    reason: "already_unlocked",
+                    detail: "already_unlocked",
+                    attempts: i - 1,
+                    elapsedMs: Int(Date().timeIntervalSince(tStart) * 1000),
+                    via: "rpc-erhai"
+                )
             }
-            guard !paths.isPaused() else { return (false, "paused") }
+            guard !paths.isPaused() else {
+                return MatchResult(
+                    outcome: .aborted,
+                    reason: "paused",
+                    detail: "paused",
+                    attempts: i - 1,
+                    elapsedMs: Int(Date().timeIntervalSince(tStart) * 1000),
+                    via: "rpc-erhai"
+                )
+            }
             do {
                 let (img, capMs) = try CameraCapture.captureFrame(
                     backend: .erhai,
                     warmupFrames: cfg.warmupFrames,
                     timeout: cfg.timeoutSeconds
                 )
+                gotAnyFrame = true
+                recordCameraSuccess()
                 let tVis = Date()
                 let res = FaceEngine.extract(from: img, config: cfg, requireQuality: false, forceCPUOverride: useCPU)
                 let visMs = Int(Date().timeIntervalSince(tVis) * 1000)
@@ -518,28 +693,84 @@ final class UnlockDaemon {
                     log(String(format: "attempt(%@) #%d: cap=%dms vis=%dms total=%dms eng=%@ cpu=%@ dist=%.4f cos=%.4f thr=%.4f match=%@",
                                    source, i, capMs, visMs, totalMs, face.model, useCPU ? "Y" : "N",
                                    m.bestDistance, m.bestCosine, m.threshold, m.matched ? "YES" : "NO"))
+                    bestDist = m.bestDistance
+                    bestCos = m.bestCosine
+                    lastLabel = m.bestTemplate?.label ?? ""
+                    lastReason = m.matched ? "matched" : "mismatch"
                     lastInfo = String(format: "%.4f %.4f", m.bestDistance, m.bestCosine)
                     if m.matched {
-                        return (true, lastInfo)
+                        return MatchResult(
+                            outcome: .matched,
+                            reason: "matched",
+                            detail: lastInfo,
+                            label: lastLabel,
+                            distance: bestDist,
+                            cosine: bestCos,
+                            attempts: i,
+                            elapsedMs: totalMs,
+                            via: "rpc-erhai"
+                        )
                     }
                 case .noFace:
+                    lastReason = "no_face"
                     lastInfo = "no_face"
                     log("attempt(\(source)) #\(i): cap=\(capMs)ms vis=\(visMs)ms total=\(totalMs)ms no face")
                 case .tooSmall(let r):
+                    lastReason = "face_too_small"
                     lastInfo = String(format: "too_small:%.2f", r)
                 case .tooDark(let b):
+                    lastReason = "too_dark"
                     lastInfo = String(format: "too_dark:%.2f", b)
                 case .eyesMissing:
+                    lastReason = "eyes_missing"
                     lastInfo = "eyes_missing"
                 case .failed(let msg):
+                    lastReason = "extract_failed"
                     lastInfo = msg
+                }
+                if i < attempts {
+                    Thread.sleep(forTimeInterval: 0.85)
                 }
             } catch {
                 lastInfo = error.localizedDescription
                 log("attempt(\(source)) #\(i): camera error \(error.localizedDescription)")
+                if let camErr = error as? CameraError, camErr.isBusy {
+                    recordCameraBusy(detail: error.localizedDescription)
+                    return MatchResult(
+                        outcome: .cameraUnavailable,
+                        reason: "camera_busy",
+                        detail: lastInfo,
+                        attempts: i,
+                        elapsedMs: Int(Date().timeIntervalSince(tStart) * 1000),
+                        via: "rpc-erhai"
+                    )
+                }
+                if CameraError.isFatalForRetry(error) {
+                    return MatchResult(
+                        outcome: .cameraUnavailable,
+                        reason: "camera_unavailable",
+                        detail: lastInfo,
+                        attempts: i,
+                        elapsedMs: Int(Date().timeIntervalSince(tStart) * 1000),
+                        via: "rpc-erhai"
+                    )
+                }
+                if !gotAnyFrame && i < attempts {
+                    Thread.sleep(forTimeInterval: 0.85)
+                }
             }
         }
-        return (false, lastInfo)
+        return MatchResult(
+            outcome: gotAnyFrame ? .mismatch : .cameraUnavailable,
+            reason: gotAnyFrame ? lastReason : "camera_unavailable",
+            detail: lastInfo,
+            label: lastLabel,
+            distance: bestDist,
+            cosine: bestCos,
+            attempts: attempts,
+            elapsedMs: Int(Date().timeIntervalSince(tStart) * 1000),
+            via: "rpc-erhai"
+        )
     }
 
     private func loadCachedConfig() -> AppConfig {
@@ -618,7 +849,7 @@ final class UnlockDaemon {
             guiAuthKeyLock.unlock()
             return
         }
-        guard !verifyInFlight,
+        guard !isVerifyInFlight,
               !paths.isPaused(),
               Self.isAccessibilityTrusted(prompt: false) else {
             return
@@ -647,23 +878,20 @@ final class UnlockDaemon {
     }
 
     private func attemptGUIAuth(target: (pid: pid_t, bundleID: String, key: String), cfg: AppConfig) {
-        guard !verifyInFlight, !Self.isScreenCurrentlyLocked(), !paths.isPaused() else { return }
+        guard !Self.isScreenCurrentlyLocked(), !paths.isPaused() else { return }
+        guard remainingCameraBackoff() <= 0 else { return }
         let store = loadCachedStore()
         guard !store.templates.isEmpty, PasswordKeychain.exists() else { return }
+        guard tryBeginVerify() else { return }
 
-        verifyInFlight = true
         let tStart = Date()
         log("gui-auth: detected \(target.bundleID) (pid=\(target.pid))")
         FaceHUDController.shared.show(state: .scanning, label: "正在识别面容", autoHideAfter: 6.0)
 
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
-            defer {
-                DispatchQueue.main.async {
-                    self.verifyInFlight = false
-                }
-            }
-            let (matched, _) = self.performFastMatch(
+            defer { self.endVerify() }
+            let result = self.performFastMatch(
                 source: "gui-auth",
                 store: store,
                 cfg: cfg,
@@ -679,10 +907,13 @@ final class UnlockDaemon {
                 self.log("gui-auth: focus left \(target.bundleID), aborted without typing")
                 return
             }
-            if matched {
+            switch result.outcome {
+            case .matched:
                 FaceHUDController.shared.show(state: .success, label: "验证通过", autoHideAfter: 1.4)
                 self.typeCachedPasswordIntoFocusedField(context: "gui-auth:\(target.bundleID)(pid=\(target.pid))")
-            } else {
+            case .cameraUnavailable:
+                FaceHUDController.shared.show(state: .failed, label: "摄像头忙", autoHideAfter: 1.6)
+            case .mismatch, .aborted:
                 FaceHUDController.shared.show(state: .failed, label: "未识别", autoHideAfter: 1.3)
             }
         }
@@ -730,7 +961,6 @@ final class UnlockDaemon {
     }
 
     private func attemptUnlock(source: String) {
-        guard !verifyInFlight else { return }
         guard Self.isScreenCurrentlyLocked() else { return }
         guard !paths.isPaused() else {
             clearCachedPassword()
@@ -750,8 +980,8 @@ final class UnlockDaemon {
             log("attempt(\(source)): Accessibility permission not granted")
             return
         }
+        guard tryBeginVerify() else { return }
 
-        verifyInFlight = true
         let cfg = paths.loadConfig()
         let wakeStart = Date()
         log("attempt(\(source)): started (warmup=\(cfg.warmupFrames), backend=\(cfg.backend), avfAuth=\(warmAVF.isAuthorized))")
@@ -759,13 +989,13 @@ final class UnlockDaemon {
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
             defer {
+                self.endVerify()
                 DispatchQueue.main.async {
-                    self.verifyInFlight = false
                     self.earlyWakeStart = nil
                     self.earlyWakeSource = ""
                 }
             }
-            let (matched, _) = self.performFastMatch(
+            let result = self.performFastMatch(
                 source: source,
                 store: store,
                 cfg: cfg,
@@ -773,12 +1003,23 @@ final class UnlockDaemon {
                 tStart: wakeStart,
                 stopIfUnlocked: true
             )
-            if matched {
+            switch result.outcome {
+            case .matched:
                 FaceHUDController.shared.show(state: .success, label: "已解锁", autoHideAfter: 1.5)
                 self.performPasswordEntry(wakeFirst: cfg.wakeLockFieldBeforeTyping)
-            } else if Self.isScreenCurrentlyLocked() {
-                FaceHUDController.shared.show(state: .failed, label: "未识别", autoHideAfter: 1.5)
-            } else {
+            case .cameraUnavailable:
+                if Self.isScreenCurrentlyLocked() {
+                    FaceHUDController.shared.show(state: .failed, label: "摄像头忙", autoHideAfter: 1.6)
+                } else {
+                    FaceHUDController.shared.show(state: .hide)
+                }
+            case .mismatch:
+                if Self.isScreenCurrentlyLocked() {
+                    FaceHUDController.shared.show(state: .failed, label: "未识别", autoHideAfter: 1.5)
+                } else {
+                    FaceHUDController.shared.show(state: .hide)
+                }
+            case .aborted:
                 FaceHUDController.shared.show(state: .hide)
             }
         }
