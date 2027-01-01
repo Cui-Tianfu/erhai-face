@@ -117,7 +117,20 @@ final class FaceHUDController {
     private let paths = Paths()
     var lastFrameLog: String = ""
 
-    private init() {}
+    private init() {
+        let recenter: (Notification) -> Void = { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, let panel = self.panel else { return }
+                self.positionPanel(panel: panel, cfg: self.paths.loadConfig())
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil, queue: .main, using: recenter)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil, queue: .main, using: recenter)
+    }
 
     static func postRemote(state: FaceHUDState, label: String? = nil) {
         var info: [String: String] = ["state": state.rawValue]
@@ -202,7 +215,7 @@ final class FaceHUDController {
             panel.orderFrontRegardless()
             // Re-assert frame after SkyLight delegation / orderFront so WindowServer never pins it to (0,0)
             let wsRect = self.syncWindowServerFrame(panel: panel, target: target)
-            self.lastFrameLog = "hud frame=\(panel.frame) ws=\(wsRect.map { "\($0)" } ?? "nil") locked=\(locked) delegated=\(self.isDelegatedToLockSpace) vis=\(panel.isVisible) screen=\(NSScreen.main?.frame ?? .zero)"
+            self.lastFrameLog = "hud frame=\(panel.frame) ws=\(wsRect.map { "\($0)" } ?? "nil") locked=\(locked) delegated=\(self.isDelegatedToLockSpace) vis=\(panel.isVisible) target=\(target)"
 
             // Verify WindowServer bounds after the transaction commits; if a panel gets permanently
             // stuck at (0,0) in WindowServer while AppKit caches target frame, recreate it cleanly.
@@ -308,13 +321,21 @@ final class FaceHUDController {
     }
 
     private func computeTargetFrame(cfg: AppConfig, size: NSSize = NSSize(width: 400, height: 400)) -> NSRect {
-        let frame: NSRect
-        if let screen = NSScreen.main ?? NSScreen.screens.first {
-            frame = screen.frame
-        } else {
-            let b = CGDisplayBounds(CGMainDisplayID())
-            frame = NSRect(x: b.origin.x, y: b.origin.y, width: b.width, height: b.height)
+        // Read live Quartz bounds: NSScreen.main follows focus and can retain
+        // a stale external display origin after wake or rearrangement.
+        let primary = CGMainDisplayID()
+        let mainBounds = CGDisplayBounds(primary)
+        var bounds = mainBounds
+        if CGDisplayIsBuiltin(primary) == 0 {
+            var displays = [CGDirectDisplayID](repeating: 0, count: 32)
+            var count: UInt32 = 0
+            if CGGetActiveDisplayList(UInt32(displays.count), &displays, &count) == .success,
+               let internalID = displays.prefix(Int(count)).first(where: { CGDisplayIsBuiltin($0) != 0 }) {
+                bounds = CGDisplayBounds(internalID)
+            }
         }
+        let frame = NSRect(x: bounds.minX, y: mainBounds.height - bounds.maxY,
+                           width: bounds.width, height: bounds.height)
         let x = round(frame.midX - size.width / 2.0 + CGFloat(cfg.hudOffsetX))
         let y: CGFloat
         if cfg.hudPosition == "center" {
@@ -326,9 +347,7 @@ final class FaceHUDController {
     }
 
     private func toTopLeftPoint(_ appKitFrame: NSRect) -> CGPoint {
-        let primaryHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
-            ?? NSScreen.screens.first?.frame.height
-            ?? CGDisplayBounds(CGMainDisplayID()).height
+        let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
         return CGPoint(x: appKitFrame.origin.x, y: primaryHeight - appKitFrame.maxY)
     }
 
