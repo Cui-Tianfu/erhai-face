@@ -7,6 +7,7 @@ enum CameraError: Error, LocalizedError {
     case erhaiBinaryMissing
     case captureFailed(String)
     case busy(String)
+    case erhaiRequiresRoot(String)
     case timeout
     case noCameraAvailable
     case imageLoadFailed
@@ -20,12 +21,23 @@ enum CameraError: Error, LocalizedError {
                low.contains("kioreturnbusy")
     }
 
+    static func isRootRequiredMessage(_ msg: String) -> Bool {
+        let low = msg.lowercased()
+        return low.contains("sudo") ||
+               low.contains("must be run as root") ||
+               low.contains("requires root") ||
+               low.contains("run as root") ||
+               low.contains("permission denied") ||
+               low.contains("operation not permitted") ||
+               low.contains("geteuid")
+    }
+
     static func isFatalForRetry(_ error: Error) -> Bool {
         switch error {
-        case CameraError.busy, CameraError.permissionDenied, CameraError.erhaiBinaryMissing, CameraError.noCameraAvailable:
+        case CameraError.busy, CameraError.erhaiRequiresRoot, CameraError.permissionDenied, CameraError.erhaiBinaryMissing, CameraError.noCameraAvailable:
             return true
         case CameraError.captureFailed(let msg):
-            return isBusyMessage(msg)
+            return isBusyMessage(msg) || isRootRequiredMessage(msg)
         default:
             return false
         }
@@ -44,7 +56,9 @@ enum CameraError: Error, LocalizedError {
         case .captureFailed(let msg):
             return "抓帧失败: \(msg)"
         case .busy(let msg):
-            return "前置摄像头忙/不可用 (\(msg))；若持续出现，可能是驱动异常锁定 (gHardwareUnsafe)，需重启系统恢复"
+            return "前置摄像头忙/不可用 (\(msg))；若持续出现，可能是旧版驱动异常锁定 (gHardwareUnsafe)，建议升级至 onepluspad-2pro-macos v1.3.0+ 或重启系统恢复"
+        case .erhaiRequiresRoot(let msg):
+            return "erhai-camera 需要 sudo/root 权限 (\(msg))；onepluspad-2pro-macos v1.3.0 起已限制非 root 调用，请改用 AVFoundation 后端（--backend avf）并在「系统设置 → 隐私与安全性 → 摄像头」授权"
         case .timeout:
             return "摄像头抓帧超时"
         case .noCameraAvailable:
@@ -65,6 +79,15 @@ enum CameraBackend: String {
 final class CameraCapture {
     static let erhaiBinaryPath = "/opt/erhai/bin/erhai-camera"
 
+    private static func hasAVFoundationCamera() -> Bool {
+        let session = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .external],
+            mediaType: .video,
+            position: .unspecified
+        )
+        return !session.devices.isEmpty
+    }
+
     static func resolveBackend(preferred: String) -> CameraBackend {
         switch preferred.lowercased() {
         case "erhai":
@@ -72,6 +95,11 @@ final class CameraCapture {
         case "avf", "avfoundation":
             return .avf
         default:
+            // Prefer AVFoundation so CLI commands work without sudo on onepluspad-2pro-macos v1.3.0+,
+            // where /opt/erhai/bin/erhai-camera requires root privileges.
+            if hasAVFoundationCamera() {
+                return .avf
+            }
             if FileManager.default.isExecutableFile(atPath: erhaiBinaryPath) {
                 return .erhai
             }
@@ -82,7 +110,7 @@ final class CameraCapture {
     static func listDevices() -> [String] {
         var lines: [String] = []
         if FileManager.default.isExecutableFile(atPath: erhaiBinaryPath) {
-            lines.append("erhai-camera: 可用 (\(erhaiBinaryPath))")
+            lines.append("erhai-camera: 存在 (\(erhaiBinaryPath), v1.3.0+ 需 sudo，默认优先 AVFoundation)")
         } else {
             lines.append("erhai-camera: 未找到")
         }
@@ -162,6 +190,9 @@ final class CameraCapture {
             let msg = errStr.isEmpty ? "exit \(proc.terminationStatus)" : errStr
             if CameraError.isBusyMessage(msg) {
                 throw CameraError.busy(msg)
+            }
+            if CameraError.isRootRequiredMessage(msg) {
+                throw CameraError.erhaiRequiresRoot(msg)
             }
             throw CameraError.captureFailed(msg)
         }

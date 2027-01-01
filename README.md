@@ -17,16 +17,20 @@ https://github.com/user-attachments/assets/c250ffd6-9d6d-4e3a-b42a-3a1a007a3cb2
 ## 实测环境
 
 - 机型：OnePlus Pad 2 Pro（Snapdragon 8 Elite `sm8750`，无 SEP / Touch ID / ANE）
-- 系统：**`onepluspad-2pro-macos` v1.1.0**（macOS 27.3.1，Build `26C91`，SIP 开启）
-- 摄像头：`SC820CS` 前置（`1280×960 420v`）
+- 系统：已实测 **`onepluspad-2pro-macos` v1.1.0 / v1.2.0**（macOS 27.3.1，Build `26C91`，SIP 开启），并适配 **v1.3.0** 相机权限变化
+- 摄像头：`SC820CS` 前置（`1280×960 420v`）；默认后端优先使用 **AVFoundation**（`v1.3.0` 起 `erhai-camera` 仅限 `sudo` 调用）
 - 识别引擎：**ONNX Runtime**（`YuNet` 人脸检测 `640×640` + `w600k_mbf` ArcFace 512 维特征），另保留 macOS 原生 `Vision` 作为可选回退
+
+> **上游 `v1.3.0` 兼容性提示**
+> - `onepluspad-2pro-macos` `v1.3.0`（commit `7d984b2`，#1279）已根治关流后电源回读竞态导致的 `0xe00002d5` 相机持续报忙问题；若你在旧版驱动上仍偶发该错误，`erhai-face` 也会快速退出并退避冷却。
+> - `v1.3.0` 加强了相机访问控制：应用需经系统授权后通过 AVFoundation 访问摄像头，命令行 `erhai-camera` 需 `sudo`。因此 `erhai-face` 的 `auto` 后端默认优先 AVFoundation；仅在显式指定 `--backend erhai` 或 AVFoundation 不可用时才回退 `erhai-camera`。
 
 ## 功能与实测速度
 
-1. **锁屏唤醒自动解锁**：监听 `IORegisterForSystemPower`（`kIOMessageSystemWillPowerOn`）及 `IODisplayWrangler` / `NativeGopDisplay` 提前抢跑唤醒摄像头，比 `NSWorkspace.didWakeNotification` 早 **`~84–137ms`** 启动；搭配内存缓存 Keychain（`keyMs=0`），首帧命中总耗时约 **`332–445ms`**（AI 推理仅 **`~18ms`**，其余为前置传感器上电出帧的硬件时间）。
-2. **终端 `sudo` 人脸认证**：通过 OpenPAM 模块 `/usr/local/lib/pam/pam_erhaiface.so` 接入 `/etc/pam.d/sudo_local`（不碰 `/usr/lib/pam/`，系统更新不丢失），经 Unix Socket RPC 复用常驻热备守护进程，实测 **`~321–347ms`**；SSH 会话与非 TTY 环境自动跳过。
-3. **系统 GUI 密码弹窗自动刷脸**：通过辅助功能监测系统授权弹窗的 `AXSecureTextField`（严格限定 `/System/` 路径下的 `SecurityAgent` / `LocalAuthenticationRemoteService` / `CoreServicesUIAgent` / `UserNotificationCenter` / `LocalAuthentication.UIAgent`），识别通过并二次校验焦点后自动填入并回车；同一弹窗仅触发一次，可随时关闭（`guiAuthEnabled=false`）。
-4. **Glance 风格动画 HUD**：使用 [`jonnyoo/glance`](https://github.com/jonnyoo/glance)（MIT）动画资源与 SkyLight 锁屏浮层方案，内置 WindowServer 真实坐标校验与自愈机制。
+1. **锁屏唤醒自动解锁**：监听 `IORegisterForSystemPower`（`kIOMessageSystemWillPowerOn`）、`IODisplayWrangler` / `NativeGopDisplay`、`com.apple.screensaver.didstop`，并在**仅锁屏且未休眠**时启用 `250ms` 活动监听（覆盖纯熄屏状态下的键鼠唤醒，进入整机睡眠即停止不耗电）；搭配内存缓存 Keychain（`keyMs=0`），首帧命中总耗时约 **`332–445ms`**（AI 推理仅 **`~18ms`**）。
+2. **终端 `sudo` 人脸认证**：通过 OpenPAM 模块 `/usr/local/lib/pam/pam_erhaiface.so` 接入 `/etc/pam.d/sudo_local`（不碰 `/usr/lib/pam/`，系统更新不丢失），经 Unix Socket RPC（`VERIFY` / `VERIFY_JSON`）复用常驻热备守护进程，实测 **`~314–388ms`**；SSH 会话与非 TTY 环境自动跳过。
+3. **系统 GUI 密码弹窗自动刷脸**：采用三层辅助功能检测（`systemWide` → `frontmost` → 常态 `1.2s` 节流的 `CGWindowListCopyWindowInfo`），监测 `/System/` 可信授权弹窗的 `AXSecureTextField`（含 `SecurityAgent`、`SecurityAgentHelper`、`LocalAuthenticationRemoteService`、`CoreServicesUIAgent`、`UserNotificationCenter`、`LocalAuthentication.UIAgent`、`AuthorizationPromptService`、`MCXDiskAuthorization` 与系统设置「隐私与安全性」`com.apple.settings.PrivacySecurity.extension`；刻意排除「用户与群组」改密码框和 `NetAuthAgent` 网络密码框），二次校验焦点后自动填入并回车；同一弹窗仅触发一次，可随时关闭（`guiAuthEnabled=false`）。
+4. **Glance 风格动画 HUD**：使用 [`jonnyoo/glance`](https://github.com/jonnyoo/glance)（MIT）动画资源与 SkyLight 锁屏浮层方案，优先锚定到内置屏幕（PR #2，感谢 @GitZhaoo），避免外接显示器时 HUD 偏移。
 5. **严格释放摄像头**：空闲时摄像头完全关闭；单次识别有严格帧数与超时上限；监听锁屏、息屏（`kIOMessageDeviceWillPowerOff`）和休眠（`kIOMessageSystemWillSleep`）事件，立刻中止抓帧并异步 `stopRunning()`，不拖累待机功耗。
 6. **本地隐私保护**：原始照片仅在内存中处理（`erhai-camera` 回退路径写入 `0700` 临时目录后立即删除），磁盘仅保存 `0600` 权限的人脸特征向量（`~/.config/erhai-face/templates.json`）。
 
