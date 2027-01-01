@@ -64,6 +64,20 @@ erhai-face verify --verbose
 sudo -k && sudo echo OK
 ```
 
+### 手动录入（可选）
+
+如果自动抓拍时看不清角度和光线，可以在第 5 步改用 `erhai-face enroll --preview`。此模式需要本地图形桌面、前置 AVFoundation 摄像头和 ONNX 模型，不依赖 PAM 或后台服务。
+
+![手动录入窗口（使用合成画面示意）](Resources/enrollment-preview.png)
+
+1. 点击「开启相机」，按系统提示允许摄像头。让画面中只有自己一人，确认镜像预览的人脸框、脸部亮度和脸宽占比。光线不足时可点击「屏幕补光」。
+2. 点击「拍照」定格当前画面并停止取流。「重拍」放弃当前帧，只有「保存这张」才追加一个特征向量，不写入照片。可再拍一张，或点击「完成」。
+3. 已有样本时，追加前须匹配其中至少一条 ONNX 样本。若原来只录入过 Vision 样本，请沿用原来的 `enroll` 流程。建议关闭窗口后用 `erhai-face verify --verbose` 验证。
+
+支持 `--name` 和 `--config-dir`。不要与 `--samples`、`--backend`、`--warmup`、`--timeout` 同用。原有 `enroll --samples 5` 行为不变。锁屏、隐藏、最小化或连续预览 3 分钟会停止预览并丢弃未保存的画面。
+
+开发验证：下载模型后可执行 `make test-preview`，测试仅使用合成画面和临时样本库，不开启摄像头。
+
 ### 启用锁屏自动解锁 & 系统授权弹窗
 
 ```bash

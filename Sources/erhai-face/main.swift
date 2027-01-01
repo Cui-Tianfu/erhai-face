@@ -55,6 +55,7 @@ func printUsage() {
       erhai-face devices                                 查看可用摄像头后端
       erhai-face test-camera [--backend auto|erhai|avf]  测试抓帧耗时和人脸检测（不保存照片）
       erhai-face enroll [--name NAME] [--samples N]      录入人脸模板（默认 5 张）
+      erhai-face enroll --preview [--name NAME]          前摄预览、手动拍照并逐张确认保存（ONNX）
       erhai-face verify [--timeout S] [--verbose] [--json] [--quiet]
                                                          验证人脸（匹配返回 exit 0，否则 exit 1）
       erhai-face delete [--id ID | --all]                删除人脸模板
@@ -219,6 +220,18 @@ func run() -> Int32 {
 
     case "enroll":
         let label = args.options["name"] ?? NSUserName()
+        if args.flags.contains("preview") {
+            guard args.options["samples"] == nil, args.options["backend"] == nil,
+                  args.options["warmup"] == nil, args.options["timeout"] == nil else {
+                fputs("--preview 使用前置 AVFoundation 相机，逐张确认；请勿同时指定 --samples、--backend、--warmup 或 --timeout。\n", stderr)
+                return 1
+            }
+            guard cfg.engine == "onnx", FaceEngine.isOnnxAvailable else {
+                fputs("手动预览需要 ONNX 引擎和模型。请先运行 make download-models，或用 enroll 自动录入。\n", stderr)
+                return 1
+            }
+            return EnrollmentWindow.run(paths: paths, label: label)
+        }
         let targetSamples = max(1, min(15, args.intOption("samples", default: 5)))
         let backend = CameraCapture.resolveBackend(preferred: args.options["backend"] ?? cfg.backend)
         let warmup = args.intOption("warmup", default: cfg.warmupFrames)

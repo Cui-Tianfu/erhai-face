@@ -86,6 +86,10 @@ final class FaceEngine {
         }
     }
 
+    static func prepareOnnx(threads: Int) -> Bool {
+        getOnnxEngine(threads: threads) != nil
+    }
+
     private static func getOnnxEngine(threads: Int) -> OpaquePointer? {
         onnxLock.lock()
         defer { onnxLock.unlock() }
@@ -138,7 +142,8 @@ final class FaceEngine {
         _ = cpuCIContext.createCGImage(ci, from: CGRect(x: 0, y: 0, width: size, height: size), format: .RGBA8, colorSpace: rgbColorSpace)
     }
 
-    static func extract(from pixelBuffer: CVPixelBuffer, config: AppConfig, requireQuality: Bool = false, forceCPUOverride: Bool? = nil) -> FaceExtractionResult {
+    static func extract(from pixelBuffer: CVPixelBuffer, config: AppConfig, requireQuality: Bool = false, forceCPUOverride: Bool? = nil,
+                        onDetection: ((CGRect, Double) -> Void)? = nil) -> FaceExtractionResult {
         let imgW = CVPixelBufferGetWidth(pixelBuffer)
         let imgH = CVPixelBufferGetHeight(pixelBuffer)
         guard imgW > 0, imgH > 0 else {
@@ -158,6 +163,11 @@ final class FaceEngine {
             let uvStride = Int32(CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1))
             var res = ErhaiOrtResult()
             let rc = erhai_ort_extract_nv12(eng, yBase, yStride, uvBase, uvStride, Int32(imgW), Int32(imgH), 0.65, &res)
+            // The enrollment preview also needs the box and light level of rejected frames.
+            if rc > 0, res.found != 0, let onDetection {
+                onDetection(CGRect(x: CGFloat(res.x), y: CGFloat(res.y), width: CGFloat(res.w), height: CGFloat(res.h)),
+                            Double(res.brightness))
+            }
             return wrapOnnxResult(rc: rc, res: &res, config: config)
         }
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])

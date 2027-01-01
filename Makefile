@@ -49,5 +49,16 @@ uninstall-daemon:
 uninstall:
 	bash scripts/uninstall-all.sh
 
+# Synthetic frames and a temporary template store; no camera or login credentials required.
+.PHONY: test-preview
+test-preview: $(ORT_OBJ) | $(BUILD_DIR)
+	swiftc -target arm64-apple-macosx15.0 -parse-as-library \
+		-import-objc-header Sources/erhai-face/ort_shim.h \
+		Sources/erhai-face/Config.swift Sources/erhai-face/FaceEngine.swift Sources/erhai-face/EnrollmentCapture.swift \
+		Tests/EnrollmentPreview.swift $(ORT_OBJ) $(FRAMEWORKS) \
+		-L$(ORT_LIB) -lonnxruntime -Xlinker -rpath -Xlinker $(ORT_LIB) \
+		-o $(BUILD_DIR)/test-preview
+	$(BUILD_DIR)/test-preview
+
 clean:
 	rm -rf $(BUILD_DIR)
