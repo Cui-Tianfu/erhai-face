@@ -288,8 +288,8 @@ struct EnrollmentView: View {
             HStack(spacing: 11) {
                 Image(systemName: "viewfinder").font(.system(size: 19, weight: .medium))
                     .foregroundStyle(blue).frame(width: 36, height: 36)
-                    .background(blue.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(blue.opacity(0.22)))
+                    .background(Color.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(blue.opacity(0.20), lineWidth: 0.8))
                 Text("人脸录入").font(.system(size: 15, weight: .semibold))
                 Spacer()
                 Text("已存 \(ui.total) 个样本").font(.system(size: 11, weight: .medium))
