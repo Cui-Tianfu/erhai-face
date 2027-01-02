@@ -16,6 +16,8 @@ struct ExtractedFace {
     let captureQuality: Float?
     let yawDegrees: Double?
     let rollDegrees: Double?
+    var detectorBox: CGRect? = nil
+    var keypoints: [CGPoint] = []
 }
 
 enum FaceExtractionResult {
@@ -216,7 +218,12 @@ final class FaceEngine {
             hasEyes: true,
             captureQuality: res.score,
             yawDegrees: nil,
-            rollDegrees: nil
+            rollDegrees: nil,
+            detectorBox: CGRect(x: CGFloat(res.x), y: CGFloat(res.y), width: CGFloat(res.w), height: CGFloat(res.h)),
+            keypoints: withUnsafeBytes(of: &res.kps) { bytes in
+                let p = bytes.bindMemory(to: Float.self)
+                return (0..<5).map { i in CGPoint(x: CGFloat(p[2*i]), y: CGFloat(p[2*i+1])) }
+            }
         ))
     }
 
