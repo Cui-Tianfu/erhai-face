@@ -524,16 +524,16 @@ private struct GlanceHUDView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: model.anchorPosition == "center" ? .center : .top)
     }
 
-    // Glance Original pill style: 160x160 rounded rectangle, cornerRadius 48, padding 28,
-    // with 3D top-hinge tilt-in and gentle breathing scan pulse.
+    // Glance Original pill style, kept compact for the tablet screen:
+    // rounded black island with the original 3D top-hinge tilt-in and breathing scan pulse.
     private var originalSquare: some View {
         let s = model.scale
-        let openW: CGFloat = 160 * s
-        let openH: CGFloat = 160 * s
-        let closedW: CGFloat = 80 * s
-        let closedH: CGFloat = 24 * s
-        let pad: CGFloat = 28 * s
-        let openRadius: CGFloat = 48 * s
+        let openW: CGFloat = 132 * s
+        let openH: CGFloat = 132 * s
+        let closedW: CGFloat = 72 * s
+        let closedH: CGFloat = 22 * s
+        let pad: CGFloat = 18 * s
+        let openRadius: CGFloat = 40 * s
 
         return ZStack {
             RoundedRectangle(
@@ -550,8 +550,8 @@ private struct GlanceHUDView: View {
             )
             .shadow(
                 color: .black.opacity(model.isExpanded ? 0.50 : 0.0),
-                radius: 20 * s,
-                y: 8 * s
+                radius: 18 * s,
+                y: 7 * s
             )
 
             DepthGlanceScanView(media: model.media, depthProgress: model.depthProgress)
@@ -670,17 +670,26 @@ private final class GlanceScanHostView: NSView {
     private var videos: [GlanceScanMedia: PreparedVideo] = [:]
     private let contentLayer = CALayer()
     private let stillLayer = CALayer()
+    // Black-backed replacement mark used while the original MP4 still shows its
+    // old logo phase (opening frames, and the dim-logo tail of the failure clip).
+    private let markLayer = CALayer()
     private let depthShadeLayer = CAGradientLayer()
     private var currentMedia: GlanceScanMedia?
     private var readyObservation: NSKeyValueObservation?
     private var fallbackWork: DispatchWorkItem?
+    private var logoWork: DispatchWorkItem?
+    private var hueFilter: CIFilter?
     private var depthProgress: CGFloat = 0
     private let hasStillAsset: Bool
 
     override init(frame frameRect: NSRect) {
-        if let url = GlanceMediaLocator.url(for: "unlockstatic.png"),
+        // The lock-screen HUD mark lives in hud-mark.png. It is the same blue
+        // smiling-face/bracket mark as the app icon, but transparent and without
+        // the white rounded tile so it sits inside the original Glance animation.
+        if let url = GlanceMediaLocator.url(for: "hud-mark.png"),
            let img = NSImage(contentsOf: url) {
             stillLayer.contents = img
+            markLayer.contents = img
             hasStillAsset = true
         } else {
             hasStillAsset = false
@@ -693,6 +702,11 @@ private final class GlanceScanHostView: NSView {
 
         stillLayer.contentsGravity = .resizeAspect
         contentLayer.addSublayer(stillLayer)
+
+        markLayer.backgroundColor = NSColor.black.cgColor
+        markLayer.contentsGravity = .resizeAspect
+        markLayer.isHidden = true
+        contentLayer.addSublayer(markLayer)
 
         depthShadeLayer.isHidden = true
         contentLayer.addSublayer(depthShadeLayer)
@@ -712,12 +726,25 @@ private final class GlanceScanHostView: NSView {
         CATransaction.setDisableActions(true)
         contentLayer.frame = bounds
         stillLayer.frame = contentLayer.bounds
+        markLayer.frame = contentLayer.bounds
         depthShadeLayer.frame = contentLayer.bounds
         for v in videos.values {
             v.layer.frame = contentLayer.bounds
         }
         CATransaction.commit()
         applyDepth(progress: depthProgress, force: true)
+    }
+
+    private func updateFilters(blurRadius: CGFloat) {
+        var filters: [CIFilter] = []
+        if let hue = hueFilter {
+            filters.append(hue)
+        }
+        if blurRadius > 0.01, let blur = CIFilter(name: "CIGaussianBlur") {
+            blur.setValue(blurRadius, forKey: kCIInputRadiusKey)
+            filters.append(blur)
+        }
+        contentLayer.filters = filters.isEmpty ? nil : filters
     }
 
     /// Top-hinged 3D perspective tilt matching Glance Original (`60°`, perspective `300`, blur cutoff `0.35`).
@@ -735,7 +762,7 @@ private final class GlanceScanHostView: NSView {
         guard progress > 0, height > 0 else {
             contentLayer.transform = CATransform3DIdentity
             depthShadeLayer.isHidden = true
-            contentLayer.filters = nil
+            updateFilters(blurRadius: 0)
             return
         }
 
@@ -759,13 +786,7 @@ private final class GlanceScanHostView: NSView {
 
         let cutoff: CGFloat = 0.35
         let blurAmount = max(0, (progress - cutoff) / (1 - cutoff))
-        let blurRadius = 3.0 * blurAmount
-        if blurRadius > 0.01, let blur = CIFilter(name: "CIGaussianBlur") {
-            blur.setValue(blurRadius, forKey: kCIInputRadiusKey)
-            contentLayer.filters = [blur]
-        } else {
-            contentLayer.filters = nil
-        }
+        updateFilters(blurRadius: 3.0 * blurAmount)
     }
 
     func apply(media: GlanceScanMedia) {
@@ -774,6 +795,22 @@ private final class GlanceScanHostView: NSView {
         readyObservation = nil
         fallbackWork?.cancel()
         fallbackWork = nil
+        logoWork?.cancel()
+        logoWork = nil
+
+        // Keep the original MP4 motion, but move its blue hue to green for
+        // success and orange for failure so the result state is unmistakable.
+        switch media {
+        case .idle:
+            hueFilter = nil
+        case .success:
+            hueFilter = CIFilter(name: "CIHueAdjust")
+            hueFilter?.setValue(-1.34, forKey: kCIInputAngleKey)
+        case .failure:
+            hueFilter = CIFilter(name: "CIHueAdjust")
+            hueFilter?.setValue(2.76, forKey: kCIInputAngleKey)
+        }
+        applyDepth(progress: depthProgress, force: true)
 
         let target = media.filename == nil ? nil : preparedVideo(for: media)
         for v in videos.values where v !== target {
@@ -783,6 +820,7 @@ private final class GlanceScanHostView: NSView {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             stillLayer.isHidden = !hasStillAsset
+            markLayer.isHidden = true
             CATransaction.commit()
             return
         }
@@ -796,9 +834,13 @@ private final class GlanceScanHostView: NSView {
             CATransaction.setDisableActions(true)
             target.layer.isHidden = false
             self.stillLayer.isHidden = true
+            // Cover the opening logo frames of the original MP4 with our new
+            // mark before the video becomes visible, so the old logo never shows.
+            self.markLayer.isHidden = false
             CATransaction.commit()
             target.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
             target.player.play()
+            self.startLogoTracking(media: target.media, player: target.player)
         }
 
         if target.layer.isReadyForDisplay {
@@ -812,6 +854,37 @@ private final class GlanceScanHostView: NSView {
         let fb = DispatchWorkItem { begin() }
         fallbackWork = fb
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: fb)
+    }
+
+    private func startLogoTracking(media: GlanceScanMedia, player: AVPlayer) {
+        logoWork?.cancel()
+        let task = DispatchWorkItem { [weak self, weak player] in
+            self?.syncLogoOverlay(media: media, player: player)
+        }
+        logoWork = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: task)
+    }
+
+    private func syncLogoOverlay(media: GlanceScanMedia, player: AVPlayer?) {
+        guard let player = player, currentMedia == media else { return }
+        let t = player.currentTime().seconds
+        // Success: our mark replaces the first logo phase, then the original
+        // orb/check animation takes over. Failure: after the orb the clip
+        // returns to a dim logo; replace that tail as well.
+        switch media {
+        case .success:
+            markLayer.isHidden = t > 0.10
+        case .failure:
+            markLayer.isHidden = t > 0.10 && t < 0.46
+        case .idle:
+            markLayer.isHidden = true
+        }
+        guard t < 2.2, currentMedia == media else { return }
+        let next = DispatchWorkItem { [weak self, weak player] in
+            self?.syncLogoOverlay(media: media, player: player)
+        }
+        logoWork = next
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: next)
     }
 
     private func rewind(_ video: PreparedVideo) {
@@ -838,6 +911,8 @@ private final class GlanceScanHostView: NSView {
         let v = PreparedVideo(media: media, url: url)
         v.layer.frame = contentLayer.bounds
         contentLayer.insertSublayer(v.layer, below: depthShadeLayer)
+        // Keep the replacement-mark layer above every prepared video layer.
+        contentLayer.insertSublayer(markLayer, above: v.layer)
         videos[media] = v
         return v
     }

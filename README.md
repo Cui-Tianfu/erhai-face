@@ -82,6 +82,35 @@ make install-daemon
 #    - 摄像头：守护进程首次启动时会自动弹出授权请求（或运行 erhai-face request-camera）
 ```
 
+## 可选：图形化人脸录入（实验性）
+
+先按上面的步骤安装 ONNX 模型及命令行工具。使用 macOS 15 或更新版本及相应的命令行工具，在仓库根目录执行：
+
+```bash
+bash Enrollment/build.sh
+mkdir -p "$HOME/Applications"
+ditto "build/staging.noindex/人脸录入.app" "$HOME/Applications/人脸录入.app"
+open "$HOME/Applications/人脸录入.app"
+```
+
+构建脚本通过 `brew --prefix onnxruntime` 查找依赖，生成图标、本地签名的应用，并运行测试。测试使用临时模板库和合成数据，不启动摄像头。构建目录使用 `.noindex` 避免聚焦搜索重复索引。重新签名后可能需要再次授予摄像头权限。
+
+应用、Dock 图标和识别弹窗（HUD）共用同一枚「四角取景框＋发光笑脸」标志；HUD 保留原来的黑色灵动岛/MP4 动画与缩小尺寸，只替换内部标志，并在成功/失败时改变色调。`README` 里的应用构建不会自动重编命令行守护程序；要让 HUD 也使用当前版本，请再执行：
+
+```bash
+make -s ORT_INC="$(brew --prefix onnxruntime)/include/onnxruntime" ORT_LIB="$(brew --prefix onnxruntime)/lib"
+sudo install -m 0755 -o root -g wheel build/erhai-face /usr/local/bin/erhai-face
+sudo install -m 0644 -o root -g wheel Resources/hud-mark.png /usr/local/share/erhai-face/hud-mark.png
+launchctl kickstart -k "gui/$(id -u)/com.erhai.face-unlock"
+```
+
+- 点「开始录入」，依次正视、左转、右转、抬头、低头。软件根据面部区域自动调整亮度，必要时可拖动滑块微调。过曝或过暗丢失的细节无法恢复。
+- 每个方向连续取得三帧合格画面后选取其中最清晰的一帧。已有模板时，正面样本必须匹配已有用户，其余角度与本次正面样本比对。五个方向全部完成后才追加到当前用户的模板库；中途取消不保存。
+- 有样本时可点「测试识别」，通过已运行的 `unlock-daemon` 的 `VERIFY_JSON` 接口比对**全部已存样本**，显示结果和耗时。测试不输入密码，也不修改模板。录入窗口的亮度调整不影响后台验证。
+- 垃圾桶会在确认后**清空所有样本**，包括命令行录入的样本。重新录入前请使用密码。请勿同时在其他窗口或命令行修改模板。
+
+这是一种采样引导方式，不提供活体检测。角度、清晰度和身份一致性均为估计值，仍有误判风险。工具使用本地 ONNX 模型，不支持 Vision 特征模板的迁移。删除应用时可直接将其移到废纸篓，模板由 `erhai-face` 共享管理。
+
 ## 常用配置与调试
 
 ```bash

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.erhai.face-enrollment</string>
+<key>CFBundleName</key><string>人脸录入</string>
+<key>CFBundleDisplayName</key><string>人脸录入</string>
+<key>CFBundleExecutable</key><string>Enroll</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleIconFile</key><string>AppIcon.icns</string>
+<key>CFBundleShortVersionString</key><string>0.1</string>
+<key>NSCameraUsageDescription</key><string>使用前摄显示实时画面并提取人脸特征，照片不保存、不上传。</string>
+</dict></plist>
