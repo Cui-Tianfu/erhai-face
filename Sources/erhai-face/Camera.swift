@@ -23,7 +23,10 @@ enum CameraError: Error, LocalizedError {
 
     static func isRootRequiredMessage(_ msg: String) -> Bool {
         let low = msg.lowercased()
-        return low.contains("sudo") ||
+        return low.contains("0xe00002c2") ||
+               low.contains("kioreturnnotprivileged") ||
+               low.contains("not privileged") ||
+               low.contains("sudo") ||
                low.contains("must be run as root") ||
                low.contains("requires root") ||
                low.contains("run as root") ||
